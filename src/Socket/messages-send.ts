@@ -1344,7 +1344,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	const setChatWallpaper = async (
 		jid: string,
 		image: WAMediaUpload,
-		{ dimLevel = 0, timeoutMs = 30_000 }: { dimLevel?: number; timeoutMs?: number } = {}
+		{ dimLevel = 0, timeoutMs = 30_000, colorSchemeId }: { dimLevel?: number; timeoutMs?: number; colorSchemeId?: string } = {}
 	) => {
 		assertThemeGroup(jid)
 		if (!Number.isFinite(dimLevel)) {
@@ -1363,6 +1363,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 
 			return await relayChatTheme(jid, {
+				...(colorSchemeId?.trim() ? { colorSchemeId: colorSchemeId.trim() } : {}),
 				customImage: {
 					directPath: uploaded.directPath,
 					mediaKey: media.mediaKey,
