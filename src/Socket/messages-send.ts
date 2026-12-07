@@ -1408,6 +1408,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		waUploadToServer,
 		setChatTheme,
 		setChatWallpaper,
+		// Read the application's existing message store without creating another cache.
+		getCachedMessage: (key: WAMessageKey) => config.getMessage(key),
 		fetchPrivacySettings,
 		sendPeerDataOperationMessage,
 		createParticipantNodes,
