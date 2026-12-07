@@ -1,5 +1,6 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
+import { unlink } from 'node:fs/promises'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_TTLS, NO_GROUP_METADATA_CACHE, WA_DEFAULT_EPHEMERAL } from '../Defaults'
 import type {
@@ -11,7 +12,8 @@ import type {
 	MiscMessageGenerationOptions,
 	SocketConfig,
 	WAMessage,
-	WAMessageKey
+	WAMessageKey,
+	WAMediaUpload
 } from '../Types'
 import {
 	aggregateMessageKeysNotFromMe,
@@ -23,6 +25,7 @@ import {
 	encodeNewsletterMessage,
 	encodeSignedDeviceIdentity,
 	encodeWAMessage,
+	encryptedStream,
 	encryptMediaRetryRequest,
 	extractDeviceJids,
 	generateMessageIDV2,
@@ -70,6 +73,21 @@ import {
 } from '../WABinary'
 import { USyncQuery, USyncUser } from '../WAUSync'
 import { makeNewsletterSocket } from './newsletter'
+
+// The runtime WAProto supports protocol 34, but the checked-in declarations
+// have not yet been synchronized with that runtime.
+const CHAT_THEME_SETTING = 34 as proto.Message.ProtocolMessage.Type
+
+type ChatThemePayload = {
+	colorSchemeId?: string
+	customImage?: {
+		directPath: string
+		mediaKey: Uint8Array
+		fileEncSha256: Uint8Array
+		fileSha256: Uint8Array
+		dimLevel: number
+	}
+}
 
 export const makeMessagesSocket = (config: SocketConfig) => {
 	const {
@@ -1225,7 +1243,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	}
 
 	const getMediaType = (message: proto.IMessage) => {
-		if (message.imageMessage) {
+		if (message.protocolMessage?.type === CHAT_THEME_SETTING) {
+			return 'chat_theme'
+		} else if (message.imageMessage) {
 			return 'image'
 		} else if (message.videoMessage) {
 			return message.videoMessage.gifPlayback ? 'gif' : 'video'
@@ -1292,6 +1312,70 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 	const waUploadToServer = getWAUploadToServer(config, refreshMediaConn)
 
+	const assertThemeGroup = (jid: string) => {
+		if (!isJidGroup(jid)) {
+			throw new Boom('Chat themes are only supported for groups', { statusCode: 400 })
+		}
+	}
+
+	const relayChatTheme = async (jid: string, theme: ChatThemePayload) => {
+		assertThemeGroup(jid)
+		const protocolMessage: proto.Message.IProtocolMessage & {
+			chatThemeSetting: ChatThemePayload & { settingTimestampMs: number }
+		} = {
+			type: CHAT_THEME_SETTING,
+			chatThemeSetting: { ...theme, settingTimestampMs: Date.now() }
+		}
+
+		return relayMessage(jid, { protocolMessage }, { additionalAttributes: { type: 'media' } })
+	}
+
+	/** Set a predefined group color scheme. The account must have permission to change the group theme. */
+	const setChatTheme = async (jid: string, colorSchemeId: string) => {
+		assertThemeGroup(jid)
+		if (!colorSchemeId.trim()) {
+			throw new Boom('A color scheme ID is required', { statusCode: 400 })
+		}
+
+		return relayChatTheme(jid, { colorSchemeId: colorSchemeId.trim() })
+	}
+
+	/** Upload and apply a custom group wallpaper. Pass only trusted media or URLs. */
+	const setChatWallpaper = async (
+		jid: string,
+		image: WAMediaUpload,
+		{ dimLevel = 0, timeoutMs = 30_000 }: { dimLevel?: number; timeoutMs?: number } = {}
+	) => {
+		assertThemeGroup(jid)
+		if (!Number.isFinite(dimLevel)) {
+			throw new Boom('Invalid wallpaper dim level', { statusCode: 400 })
+		}
+
+		const media = await encryptedStream(image, 'chat-wallpaper-image', { logger, opts: httpRequestOptions })
+		try {
+			const uploaded = await waUploadToServer(media.encFilePath, {
+				mediaType: 'chat-wallpaper-image',
+				fileEncSha256B64: media.fileEncSha256.toString('base64'),
+				timeoutMs
+			})
+			if (!uploaded.directPath) {
+				throw new Boom('Wallpaper upload did not return a direct path')
+			}
+
+			return await relayChatTheme(jid, {
+				customImage: {
+					directPath: uploaded.directPath,
+					mediaKey: media.mediaKey,
+					fileEncSha256: media.fileEncSha256,
+					fileSha256: media.fileSha256,
+					dimLevel
+				}
+			})
+		} finally {
+			await unlink(media.encFilePath).catch(err => logger.warn({ err }, 'failed deleting temporary wallpaper'))
+		}
+	}
+
 	const waitForMsgMediaUpdate = bindWaitForEvent(ev, 'messages.media-update')
 
 	registerSocketEndHandler(() => {
@@ -1321,6 +1405,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		// Function (not getter) so the spread in chats.ts preserves the live closure binding.
 		getMediaHost: () => mediaHost,
 		waUploadToServer,
+		setChatTheme,
+		setChatWallpaper,
 		fetchPrivacySettings,
 		sendPeerDataOperationMessage,
 		createParticipantNodes,
